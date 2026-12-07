@@ -1,4 +1,4 @@
-/* ps5_bytes.cpp - DualSense BT wire format: 0x31 input, 0x31/0x32 output, feature reports.
+/* ps5_bytes.cpp - DualSense BT wire format: 0x31 input, 0x31/0x32/0x36 output, feature reports.
  * Offset tables + valid-flag bits are documented in AGENTS.md; cross-check against
  * Linux drivers/hid/hid-playstation.c before changing anything here. */
 #include "ps5Controller.h"
@@ -7,15 +7,15 @@
 /* ============================================================ output */
 
 enum {                           /* wire offsets, byte 0 = 0xA2 HID header (CRC'd) */
-  O_VF0 = 4, O_VF1, O_MOTOR_R, O_MOTOR_L,
-  O_MUTE_LED = 12, O_POWER_SAVE, O_R2 = 14, O_L2 = 25,
-  O_VF2 = 42, O_BRIGHTNESS = 46, O_PLAYER, O_RGB,
+  O_VF0 = 4, O_VF1, O_MOTOR_R, O_MOTOR_L, O_HEADPHONE_VOL, O_SPEAKER_VOL, O_MIC_VOL, O_AUDIO,
+  O_MUTE_LED, O_POWER_SAVE, O_R2 = 14, O_L2 = 25,
+  O_AUDIO2 = 41, O_VF2, O_BRIGHTNESS = 46, O_PLAYER, O_RGB,
   O_LEN = 79
 };
 
 /* Frame starting with its HIDP header (0xA2 output / 0x53 set-feature): CRC32 (zlib, from
  * ROM) of all but the last 4 bytes, stored LE in them. */
-static void sendCrc(uint8_t* d, uint8_t len, bool control = false) {
+static void sendCrc(uint8_t* d, uint16_t len, bool control = false) {
   uint32_t crc = esp_rom_crc32_le(0, d, len - 4);
   memcpy(d + len - 4, &crc, 4);
   ps5_l2cap_send(control, d, len);
@@ -27,8 +27,9 @@ static void sendCrc(uint8_t* d, uint8_t len, bool control = false) {
  *   leds:  lightbar + player LEDs (false while handed to the firmware). */
 void ps5_send_output(bool ready, bool leds) {
   const ps5Controller::Out& o = ps5.output;
-  bool snd = ps5.isPlaying();                  /* melody owns the actuators via 0x32 */
-  uint8_t mr = snd ? 0 : o.smallRumble, ml = snd ? 0 : o.largeRumble;
+  bool speaker = ps5.speakerPlaying();
+  bool haptic = speaker || ps5.hapticPlaying();   /* melody / speaker own the actuators (0x32 / 0x36) */
+  uint8_t mr = haptic ? 0 : o.smallRumble, ml = haptic ? 0 : o.largeRumble;
   uint8_t d[O_LEN] = {0xA2, 0x31, 0x00, 0x10};
   /* Rumble emulation (0x01) + "disable audio haptics" (0x02), only while motors run (SDL).
    * Firmware >= 2.24 also has an "improved" mode (VF2 0x04): tested softer, so not used. */
@@ -44,6 +45,15 @@ void ps5_send_output(bool ready, bool leds) {
     memcpy(d + O_R2, o.rightTrigger, 11);
     memcpy(d + O_L2, o.leftTrigger, 11);
     d[O_BRIGHTNESS] = min<uint8_t>(o.ledBrightness, 2);
+    /* Speaker volume always valid (0 = silent after a stop); route + preamp only while playing. */
+    d[O_VF0] |= 0x20;
+    d[O_SPEAKER_VOL] = speaker ? o.speakerVolume : 0;
+    if (speaker) {
+      d[O_VF0]   |= 0x80;                      /* audio control */
+      d[O_VF1]   |= 0x80;                      /* audio control 2 */
+      d[O_AUDIO]  = 0x30;                      /* output path 3 = internal speaker */
+      d[O_AUDIO2] = 0x02;                      /* speaker preamp gain */
+    }
   }
   if (leds) {
     d[O_VF1]       |= 0x14;                    /* lightbar + player LEDs */
@@ -64,10 +74,23 @@ void ps5_send_reset() {
 
 /* Report 0x32 HD haptics (SAxense layout, MPL-2.0 reference): sub-packet 0x11 config,
  * sub-packet 0x12 = 64 int8 bytes = 32 stereo L/R samples at 3 kHz. Send every 10.667 ms. */
+static uint8_t g_audioReportCounter = 0;       /* +1 per 0x32 / 0x36 report */
+
 void ps5_send_haptics(const int8_t* s) {
-  static uint8_t n = 0;
-  uint8_t d[143] = {0xA2, 0x32, 0x00, 0x91, 0x07, 0xFE, 0, 0, 0, 0, 0xFF, n++, 0x92, 0x40};
+  uint8_t d[143] = {0xA2, 0x32, 0x00, 0x91, 0x07, 0xFE, 0, 0, 0, 0, 0xFF, g_audioReportCounter++, 0x92, 0x40};
   memcpy(d + 14, s, 64);
+  sendCrc(d, sizeof(d));
+}
+
+/* Report 0x36 = the same haptics + sub-packet 0x13: one 200-byte Opus frame for the speaker
+ * (ds5-bt-haptics layout, no state block). Sent instead of 0x32 while the speaker plays. */
+void ps5_send_speaker(const int8_t* s, const uint8_t* opus) {
+  uint8_t d[399] = {0xA2, 0x36, 0x00, 0x91, 0x07, 0xFE, 0x30, 0x30, 0x30, 0x30, 0x30,
+                    g_audioReportCounter++, 0x92, 0x40};
+  memcpy(d + 14, s, 64);
+  d[78] = 0x93;                                /* 0x13 | 0x80: speaker (0x96 = headphone jack) */
+  d[79] = 200;
+  memcpy(d + 80, opus, 200);
   sendCrc(d, sizeof(d));
 }
 

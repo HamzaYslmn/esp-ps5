@@ -1,19 +1,23 @@
 // testEverything.ino - every esp-ps5 feature on one sketch.
 //
 //   Left stick  -> lightbar colour wheel (white at centre)
-//   Right stick -> rumble
+//   Right stick -> rumble: right = right actuator, left = left, up = both
 //   L1 / R1     -> adaptive trigger mode  TRIANGLE    -> next player-LED pattern
 //   SQUARE      -> player-LED brightness  CIRCLE      -> melody (haptic actuators)
 //   MUTE        -> mute LED off/on/pulse  OPTIONS     -> forget (unpair) controller
 //   CROSS (X)   -> give LEDs to the pad firmware / take them back
 //   CREATE      -> power the controller off
 //   TOUCHPAD    -> dump the raw input report
+//   D-PAD DOWN  -> play extras/data/sound.opus on the built-in speaker (press again to stop)
 //
 // loop() never blocks: work is paced with millis(), the library runs on the BT task.
 //
 // First time: hold PS + Create on the controller until the lightbar flashes.
+// Speaker: Tools > Partition Scheme > Huge APP, then run extras/upload_data.ps1 once.
+// Own sounds: uv run extras/make_opus.py in.wav extras/data/sound.opus
 
 #include <ps5Controller.h>
+#include <SPIFFS.h>
 
 static const ps5Controller::Note kTune[] = {
   {523, 120}, {659, 120}, {784, 120}, {1047, 240}, {0, 60}, {784, 120}, {1047, 360},
@@ -21,6 +25,7 @@ static const ps5Controller::Note kTune[] = {
 
 void setup() {
   Serial.begin(115200);
+  if (!SPIFFS.begin()) Serial.println("no SPIFFS: speaker test off (see header)");
   ps5.attachOnConnect([] { Serial.println("connected"); });
   ps5.attachOnDisconnect([] { Serial.println("disconnected"); });
   ps5.begin();
@@ -50,7 +55,11 @@ static void buttons() {
   for (int i = 1; i <= 5; i++) ps5.playerLed(i, (leds >> (i - 1)) & 1 ? bright : 0);
 
   if (ps5.mute.pressed)     ps5.muteLed((ps5.output.muteLed + 1) % 3);
-  if (ps5.circle.pressed)   ps5.play(kTune, sizeof(kTune) / sizeof(kTune[0]));
+  if (ps5.circle.pressed)   ps5.hapticTone(kTune);
+  if (ps5.down.pressed) {
+    if (ps5.speakerPlaying())                         ps5.speakerStop();
+    else if (!ps5.speakerPlay("/spiffs/sound.opus")) Serial.println("no /spiffs/sound.opus: run extras/upload_data.ps1");
+  }
   if (ps5.options.pressed)  ps5.forget();
   if (ps5.share.pressed)    ps5.powerOff();
   if (ps5.cross.pressed) {
@@ -63,7 +72,13 @@ static void buttons() {
   }
 }
 
-static uint8_t mag(int8_t v) { return abs(v) * 255 / 128; }   // stick -> 0..255
+static int mag(int v) { return min(abs(v) * 255 / 127, 255); }   // stick -> 0..255
+
+// Right stick -> actuators: right = right (small), left = left (large), up = both, down = off.
+static void stickRumble(int8_t x, int8_t y) {
+  int side = mag(x), both = y < 0 ? mag(y) : 0;   // push UP = negative: up adds to both, down = 0
+  ps5.rumble(max(x > 0 ? side : 0, both), max(x < 0 ? side : 0, both));
+}
 
 // Colour wheel: centre = white, angle = hue (up red, R/G/B 120 deg apart), push = saturation.
 static void stickColour(int8_t x, int8_t y) {
@@ -93,7 +108,8 @@ void loop() {
   if (now - tSend >= 20) {                   // 50 Hz output is plenty
     tSend = now;
     stickColour(ps5.lx, ps5.ly);
-    ps5.rumble(mag(ps5.rx), mag(ps5.ry)).send();
+    stickRumble(ps5.rx, ps5.ry);
+    ps5.send();
   }
   if (now - tReport >= 1000) { tReport = now; report(); }
 }

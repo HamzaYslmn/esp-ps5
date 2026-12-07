@@ -7,9 +7,11 @@ Protocol cross-checked against Linux `hid-playstation.c`, SDL `SDL_hidapi_ps5.c`
 
 ```
 src/ps5Controller.h      public API + internal glue declarations
-src/ps5Controller.cpp    bring-up, async scan/connect, output scheduling, LED gate, sound, trigger encoders
-src/ps5_bytes.cpp        all byte work: 0x31 parse, 0x31 / reset / 0x32 builders, feature reports, ROM CRC32
+src/ps5Controller.cpp    bring-up, async scan/connect, output scheduling, LED gate, haptics, speaker file, triggers
+src/ps5_bytes.cpp        all byte work: 0x31 parse, 0x31 / reset / 0x32 / 0x36 builders, feature reports, ROM CRC32
 src/bluedroid/           L2CAP transport (PSM 0x11 + 0x13), page scan, hand-declared Bluedroid internals
+examples/                .ino only: basicExample (controls), testEverything (every feature)
+extras/                  make_opus.py (uv: audio -> 200-byte CBR Opus), upload_data.ps1 (data/ -> SPIFFS), data/
 ```
 
 ## Flow (nothing blocks; frames go out from the Bluetooth task)
@@ -21,7 +23,8 @@ src/bluedroid/           L2CAP transport (PSM 0x11 + 0x13), page scan, hand-decl
 3. Both channels configured → non-connectable, `ps5_on_link(true)` → one output frame (starts 0x31 input)
    + GET feature 0x20 (firmware); its reply triggers GET 0x05 (calibration).
 4. Every input report (`ps5_on_input`, BT task): parse → LED gate → send pending output (≤ every 10 ms)
-   → haptics frame if a melody is due. `send()` only sets a dirty flag.
+   → one audio frame per 10.667 ms (0x36 while the speaker plays, else 0x32 while a melody plays).
+   `send()` only sets a dirty flag.
 5. LED gate (SDL): pad plays its connect animation until its sensor clock ≥ 10200000 (0.33 µs ticks,
    ~3.4 s after pad power-on). Before that, frames carry rumble only. Then one reset-only frame
    (VF1 bit 3), latch ready, then full frames. Same reset when `releaseLeds` toggles.
@@ -35,12 +38,15 @@ src/bluedroid/           L2CAP transport (PSM 0x11 + 0x13), page scan, hand-decl
 | 1 | `0x31` |
 | 2 | seq tag, kept 0 (SDL) |
 | 3 | `0x10` |
-| 4 | valid_flag0: 0x01 rumble emulation + 0x02 disable audio haptics (only while motors ≠ 0), 0x04 R2, 0x08 L2 |
-| 5 | valid_flag1: 0x01 mute LED, 0x02 power save, 0x04 lightbar, 0x08 reset LEDs, 0x10 player LEDs |
+| 4 | valid_flag0: 0x01 rumble emulation + 0x02 disable audio haptics (only while motors ≠ 0), 0x04 R2, 0x08 L2, 0x20 speaker volume (always, once ready), 0x80 audio control (speaker playing) |
+| 5 | valid_flag1: 0x01 mute LED, 0x02 power save, 0x04 lightbar, 0x08 reset LEDs, 0x10 player LEDs, 0x80 audio control 2 (speaker playing) |
 | 6 / 7 | motor right (small) / left (large) |
+| 9 | speaker volume 0..100 (0 while not playing) |
+| 11 | audio control: 0x30 = output path 3, internal speaker |
 | 12 | mute LED 0 off, 1 solid, 2 pulse |
 | 13 | power save: bit 4 = mic hardware mute |
 | 14..24 / 25..35 | R2 / L2 trigger block: mode + 10 params |
+| 41 | audio control 2: 0x02 speaker preamp gain |
 | 42 | valid_flag2: 0x01 player-LED brightness (0x02 lightbar setup: unused, LIGHT_OUT = 3 s fade) |
 | 46 | brightness 0 bright, 1 mid, 2 dim |
 | 47 | player LEDs (5 bits) \| 0x20 instant change |
@@ -53,7 +59,14 @@ Reset-only frame: header + `0x10`, VF0 0, VF1 `0x08`, rest 0.
 
 `A2 32 00 91 07 FE 00 00 00 00 FF <ctr> 92 40` + 64 × int8 (32 stereo L/R samples, 3 kHz) + zeros + CRC32
 over 0..138 at 139..142. Every 10.667 ms. Plays only while VF0 0x02 is clear (no firmware rumble).
-Speaker = report 0x36 with 200-byte Opus frames (48 kHz) — not implemented (needs libopus).
+
+## SPEAKER 0x36 (399 bytes incl. 0xA2, ds5-bt-haptics layout, no state block)
+
+`A2 36 00 91 07 FE 30 30 30 30 30 <ctr> 92 40` + 64 haptic samples (as 0x32) + `93 C8` + 200-byte Opus
+frame (48 kHz stereo, 160 kb/s CBR, 10 ms) at 80..279 + zeros + CRC32 over 0..394 at 395..398. Sent
+instead of 0x32, same cadence and shared counter. Opus packets are copied from an Ogg file on the BT
+task (no libopus). The pad plays 10 ms per 10.667 ms report: extras/make_opus.py squeezes 48/45. Not yet
+verified on hardware; the fallback is the LinuxAudio4Dualsense5 layout (63-byte 0x10 state block first).
 
 ## Feature reports (control channel)
 
@@ -105,6 +118,15 @@ Percent → zone `(pct*9+50)/100`, strength `(pct*8+50)/100` (0 → Off).
 - LEDs: no writes during the connect animation, reset-only frame first, never LIGHT_OUT every frame,
   never RELEASE (reset) in every frame (the pad drops the link).
 - TX buffer is `sizeof(BT_HDR) + 13 + len`, not Bluedroid's 4 KB default. `latestPacket` is a copy.
+  TX length is `uint16_t`: the 0x36 speaker report is 399 bytes.
+- Audio mode: `ps5_on_input` resends 0x31 whenever melody / speaker / volume change (`sentAudioMode`), so
+  VF0 0x02 (audio haptics ↔ firmware rumble) and the speaker bytes flip without waiting for `send()`.
+  `hapticStop()` is an empty melody: it ends through `sendAudioFrame`. Melody cursor (`g_hapticNotes`, ...)
+  is shared with `loop()`: touch it only under `g_hapticMux`.
+- Speaker file: handed from `speakerPlay()` to the BT task by atomic exchange (`g_speakerNextFile`). Never
+  do file I/O under `g_hapticMux` (flash reads with interrupts masked crash).
+- `hapticTone(const Note*, size_t, uint8_t)` has no default volume on purpose: with one,
+  `hapticTone(song, 80)` picks it over the array template and reads 80 notes.
 
 ## Rough edges
 

@@ -21,7 +21,7 @@ static volatile bool g_active   = false;   /* input reports flowing */
 static volatile bool g_scanning = false;
 static volatile bool g_found    = false;
 static volatile bool g_dirty    = false;   /* send() requested a frame */
-static volatile bool g_playing  = false;
+static volatile bool g_hapticPlaying = false;   /* haptic melody running */
 static volatile uint32_t g_lastInput = 0;  /* millis() of the last report */
 static bool g_ledsReady = false;           /* pad's connect animation done (BT task only) */
 static bool g_released  = false;           /* LEDs handed to firmware (BT task only) */
@@ -29,41 +29,88 @@ static esp_bd_addr_t g_foundMac;
 
 /* ============================================================ sound (BT task, every 10.667 ms) */
 
-static const ps5Controller::Note* g_notes;
-static size_t   g_left;
-static ps5Controller::Note g_one;            /* storage for tone() */
-static uint32_t g_phase, g_step, g_noteLeft;  /* DDS phase, phase step, samples left in note */
-static int8_t   g_amp;
+/* Melody state: written by loop() (hapticTone), consumed by the BT task. Guarded by g_hapticMux,
+ * else a retrigger mid-melody can mix the old cursor with the new array. */
+static portMUX_TYPE g_hapticMux = portMUX_INITIALIZER_UNLOCKED;
+static const ps5Controller::Note* g_hapticNotes;
+static size_t   g_hapticNotesLeft;
+static uint32_t g_hapticPhase, g_hapticStep, g_hapticSamplesLeft;  /* DDS phase, phase step, samples left in note */
+static int8_t   g_hapticAmplitude;
 
-static int8_t wave(uint32_t ph, int a) { return (ph & 0x80000000u) ? a : -a; }
-static int8_t clip(int v) { return constrain(v, -127, 127); }
+static int8_t squareWave(uint32_t phase, int amplitude) { return (phase & 0x80000000u) ? amplitude : -amplitude; }
+static int8_t clipSample(int sample) { return constrain(sample, -127, 127); }
 
-/* 32 stereo samples at 3 kHz per 0x32 report. Haptics mode disables firmware rumble,
- * so rumble is mixed in as low square waves (left 40 Hz, right 120 Hz). */
-static void soundStep() {
-  static int64_t next = 0;
-  static uint32_t rl, rr;
-  if (!g_playing) return;
-  int64_t now = esp_timer_get_time();
-  if (now < next) return;
-  next = now - next > 50000 ? now + 10667 : next + 10667;   /* keep cadence, no burst after gaps */
-  int8_t s[64] = {};
-  int lA = ps5.output.largeRumble >> 1, rA = ps5.output.smallRumble >> 1;
-  for (int i = 0; i < 64; i += 2) {
-    s[i]     = wave(rl += 57266230u, lA);      /* 2^32 * 40 / 3000 */
-    s[i + 1] = wave(rr += 171798692u, rA);     /* 2^32 * 120 / 3000 */
-    while (!g_noteLeft && g_left) {
-      g_step = (uint32_t)(((uint64_t)g_notes->hz << 32) / 3000);
-      g_noteLeft = g_notes->ms * 3u;           /* 3 samples per ms */
-      g_notes++; g_left--;
+/* Speaker file: speakerPlay() (loop) opens it and hands it over; the BT task reads one 200-byte
+ * Opus packet per frame and closes it. Lock-free handover: file I/O must never run under g_hapticMux. */
+static FILE* volatile g_speakerNextFile = nullptr;   /* set by speakerPlay, taken by the BT task */
+static volatile bool  g_speakerStopRequested = false;
+static FILE* volatile g_speakerFile = nullptr;       /* playing; written by the BT task only */
+static uint8_t g_oggLacing[255], g_oggSegments, g_oggNextSegment;   /* current Ogg page's lacing table */
+
+static void closeSpeakerFile() {
+  if (g_speakerFile) { fclose(g_speakerFile); g_speakerFile = nullptr; }
+}
+
+static void takeSpeakerRequests() {           /* BT task: a new file first, then a stop */
+  FILE* next = __atomic_exchange_n(&g_speakerNextFile, nullptr, __ATOMIC_ACQ_REL);
+  if (next) { closeSpeakerFile(); g_speakerFile = next; g_oggSegments = g_oggNextSegment = 0; }
+  if (__atomic_exchange_n(&g_speakerStopRequested, false, __ATOMIC_ACQ_REL)) closeSpeakerFile();
+}
+
+/* Next 200-byte Opus packet of the Ogg stream. Header packets (OpusHead, OpusTags) and packets of
+ * any other size are skipped; 8 skips in a row = not a make_opus.py file, give up. */
+static bool readSpeakerPacket(uint8_t* opus) {
+  for (int skipped = 0; skipped < 8; skipped++) {
+    if (g_oggNextSegment >= g_oggSegments) {   /* next page: 27-byte header + lacing table */
+      uint8_t page[27];
+      if (fread(page, 1, 27, g_speakerFile) != 27 || memcmp(page, "OggS", 4) ||
+          fread(g_oggLacing, 1, page[26], g_speakerFile) != page[26]) return false;
+      g_oggSegments = page[26]; g_oggNextSegment = 0;
     }
-    if (!g_noteLeft) { g_playing = false; break; }   /* rest of the frame stays silent */
-    int8_t m = g_step ? wave(g_phase, g_amp) : 0;
-    s[i] = clip(s[i] + m); s[i + 1] = clip(s[i + 1] + m);
-    g_phase += g_step;
-    g_noteLeft--;
+    size_t length = 0; uint8_t lace;
+    do { lace = g_oggLacing[g_oggNextSegment++]; length += lace; } while (lace == 255 && g_oggNextSegment < g_oggSegments);
+    if (length == 200) return fread(opus, 1, 200, g_speakerFile) == 200;
+    fseek(g_speakerFile, length, SEEK_CUR);
   }
-  ps5_send_haptics(s);
+  return false;
+}
+
+/* One audio report per 10.667 ms: 0x36 (haptics + Opus) while the speaker plays, else 0x32.
+ * 32 stereo haptic samples at 3 kHz. Haptics mode disables firmware rumble, so rumble is mixed in
+ * as low square waves (left 40 Hz, right 120 Hz). A melody (also a stop, which is an empty one)
+ * ends here; the rest of its frame carries rumble only. */
+static void sendAudioFrame() {
+  static int64_t nextFrameUs = 0;
+  static uint32_t leftRumblePhase, rightRumblePhase;
+  takeSpeakerRequests();
+  if (!g_hapticPlaying && !g_speakerFile) return;
+  int64_t now = esp_timer_get_time();
+  if (now < nextFrameUs) return;
+  nextFrameUs = now - nextFrameUs > 50000 ? now + 10667 : nextFrameUs + 10667;   /* keep cadence, no burst after gaps */
+  int8_t samples[64] = {};
+  int leftRumble = ps5.output.largeRumble >> 1, rightRumble = ps5.output.smallRumble >> 1;
+  portENTER_CRITICAL(&g_hapticMux);
+  bool melody = g_hapticPlaying;
+  for (int i = 0; i < 64; i += 2) {
+    samples[i]     = squareWave(leftRumblePhase += 57266230u, leftRumble);     /* 2^32 * 40 / 3000 */
+    samples[i + 1] = squareWave(rightRumblePhase += 171798692u, rightRumble);  /* 2^32 * 120 / 3000 */
+    if (!melody) continue;
+    while (!g_hapticSamplesLeft && g_hapticNotesLeft) {
+      g_hapticStep = (uint32_t)(((uint64_t)g_hapticNotes->hz << 32) / 3000);
+      g_hapticSamplesLeft = g_hapticNotes->ms * 3u;           /* 3 samples per ms */
+      g_hapticNotes++; g_hapticNotesLeft--;
+    }
+    if (!g_hapticSamplesLeft) { g_hapticPlaying = melody = false; continue; }
+    int8_t note = g_hapticStep ? squareWave(g_hapticPhase, g_hapticAmplitude) : 0;
+    samples[i] = clipSample(samples[i] + note); samples[i + 1] = clipSample(samples[i + 1] + note);
+    g_hapticPhase += g_hapticStep;
+    g_hapticSamplesLeft--;
+  }
+  portEXIT_CRITICAL(&g_hapticMux);
+  uint8_t opus[200];
+  if (g_speakerFile && readSpeakerPacket(opus)) { ps5_send_speaker(samples, opus); return; }
+  closeSpeakerFile();                          /* end of file (or not one): back to 0x32 */
+  ps5_send_haptics(samples);
 }
 
 /* ============================================================ link events (BT task) */
@@ -76,7 +123,8 @@ void ps5_on_link(bool up) {
     ps5_get_feature(0x20);                    /* firmware version, then calibration (0x05) */
     return;
   }
-  g_playing = false;
+  g_hapticPlaying = false;
+  closeSpeakerFile();
   bool was = g_active;
   g_active = false;
   if (was && ps5.onDisconnect) ps5.onDisconnect();
@@ -103,12 +151,18 @@ void ps5_on_input(const uint8_t* p, uint16_t len) {
     g_released = ps5.output.releaseLeds; ps5_send_reset(); g_dirty = true;
   }
 
+  /* A 0x31 frame's VF0 0x02 + motors and speaker bytes depend on melody / speaker / volume:
+   * resend on every change, before sendAudioFrame so a start flips mode ahead of its first 0x32/0x36. */
+  static uint16_t sentAudioMode = 0;
+  uint16_t audioMode = g_hapticPlaying | ps5.speakerPlaying() << 1 | ps5.output.speakerVolume << 2;
+  if (sentAudioMode != audioMode) g_dirty = true;
+
   static uint32_t lastTx = 0;                 /* send() is rate-limited here to 10 ms */
   if (g_dirty && now - lastTx >= 10) {
-    g_dirty = false; lastTx = now;
+    g_dirty = false; lastTx = now; sentAudioMode = audioMode;
     ps5_send_output(g_ledsReady, g_ledsReady && !g_released);
   }
-  soundStep();
+  sendAudioFrame();
   if (ps5.onPacket) ps5.onPacket();
 }
 
@@ -219,16 +273,38 @@ ps5Controller& ps5Controller::micMute(bool on)       { output.micMute = on; retu
 ps5Controller& ps5Controller::releaseLeds(bool on)   { output.releaseLeds = on; return *this; }
 ps5Controller& ps5Controller::send()                 { g_dirty = true; return *this; }
 
-void ps5Controller::play(const Note* notes, size_t count, uint8_t volume) {
-  g_playing = false;
-  if (!notes || !count) return;
-  g_notes = notes; g_left = count; g_noteLeft = 0; g_phase = 0;
-  g_amp = min<uint8_t>(volume, 100) * 127 / 100;
-  g_playing = true;                           /* BT task picks it up on the next report */
+/* Caller holds g_hapticMux. An empty melody while playing = stop: sendAudioFrame ends it next frame. */
+static void startHapticMelody(const ps5Controller::Note* notes, size_t count, uint8_t volume) {
+  g_hapticNotes = notes; g_hapticNotesLeft = notes ? count : 0; g_hapticSamplesLeft = 0; g_hapticPhase = 0;
+  g_hapticAmplitude = min<uint8_t>(volume, 100) * 127 / 100;
+  g_hapticPlaying = g_hapticPlaying || g_hapticNotesLeft;
 }
-void ps5Controller::tone(uint16_t hz, uint16_t ms, uint8_t volume) { g_playing = false; g_one = {hz, ms}; play(&g_one, 1, volume); }
-void ps5Controller::stopSound()       { g_playing = false; }
-bool ps5Controller::isPlaying() const { return g_playing; }
+void ps5Controller::hapticTone(const Note* notes, size_t count, uint8_t volume) {
+  portENTER_CRITICAL(&g_hapticMux);
+  startHapticMelody(notes, count, volume);
+  portEXIT_CRITICAL(&g_hapticMux);
+}
+void ps5Controller::hapticTone(uint16_t hz, uint16_t ms, uint8_t volume) {
+  static Note singleNote;
+  portENTER_CRITICAL(&g_hapticMux);
+  singleNote = {hz, ms};
+  startHapticMelody(&singleNote, 1, volume);
+  portEXIT_CRITICAL(&g_hapticMux);
+}
+void ps5Controller::hapticStop()          { hapticTone(nullptr, 0, 0); }
+bool ps5Controller::hapticPlaying() const { return g_hapticPlaying; }
+
+bool ps5Controller::speakerPlay(const char* path, uint8_t volume) {
+  FILE* file = fopen(path, "rb");
+  if (!file) return false;
+  output.speakerVolume = min<uint8_t>(volume, 100);
+  g_speakerStopRequested = false;
+  FILE* old = __atomic_exchange_n(&g_speakerNextFile, file, __ATOMIC_ACQ_REL);
+  if (old) fclose(old);                       /* never reached the BT task */
+  return true;
+}
+void ps5Controller::speakerStop()          { g_speakerStopRequested = true; }
+bool ps5Controller::speakerPlaying() const { return g_speakerFile || g_speakerNextFile; }
 
 ps5Controller& ps5Controller::playerLed(uint8_t index, uint8_t value) {
   if (index < 1 || index > 5) return *this;

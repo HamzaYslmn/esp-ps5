@@ -92,7 +92,7 @@ bool ps5_l2cap_idle()       { return !g_ctrl && !g_intr; }
 bool ps5_l2cap_target(uint8_t* out) { if (out && g_hasTarget) memcpy(out, g_target, 6); return g_hasTarget; }
 void ps5_l2cap_forget()     { g_hasTarget = false; }
 
-void ps5_l2cap_send(bool control, const uint8_t* d, uint8_t len) {
+void ps5_l2cap_send(bool control, const uint8_t* d, uint16_t len) {
   /* loop() (send) and the esp_timer task (kick, sound) both write: serialize them. */
   static StaticSemaphore_t mbuf;
   static SemaphoreHandle_t mtx = xSemaphoreCreateMutexStatic(&mbuf);

@@ -17,7 +17,7 @@ class ps5Controller {
   /* ============================================================ INPUT (auto-refreshed) */
 
   int8_t  lx = 0, ly = 0, rx = 0, ry = 0;   /* sticks -128..127, 0 = center, push UP = negative */
-  uint8_t deadzone = 10;                    /* % of stick travel that reads 0. Set any value; 0 = raw */
+  float   deadzone = 12.5f;                 /* % of stick travel that reads 0 (12.5: |raw| <= 15). 0 = raw */
   uint8_t l2 = 0, r2 = 0;                   /* analog triggers 0..255 */
 
   int8_t  lxPct() const { return lx * 100 / 127; }   /* -100..100 */
@@ -67,6 +67,7 @@ class ps5Controller {
     uint8_t playerLeds = 0;                     /* 5-bit mask, bit 0 = far-left */
     uint8_t ledBrightness = 1;                  /* wire: 0=bright 1=mid 2=dim (use playerLed()) */
     uint8_t muteLed = 0;                        /* 0=off 1=on 2=pulse */
+    uint8_t speakerVolume = 90;                 /* 0..100, set by speakerPlay() */
     bool    micMute = true;                     /* mic hardware off by default */
     bool    releaseLeds = false;                /* true: lightbar + player LEDs run by the pad firmware */
     uint8_t leftTrigger[11] = {0x05}, rightTrigger[11] = {0x05};   /* [mode, p0..p9]; 0x05 = off */
@@ -109,13 +110,24 @@ class ps5Controller {
   ps5Controller& r2Machine  (uint8_t start, uint8_t end, uint8_t ampA, uint8_t ampB, uint8_t freqHz, uint8_t periodTenths);
 
   /* Sound through the HD-haptic actuators (square wave, 3 kHz sample rate, notes up to
-   * ~1.5 kHz). Non-blocking: plays in the background. hz = 0 is a rest.
+   * ~1.5 kHz). Non-blocking: plays in the background. hz = 0 is a rest. Volume 0..100.
+   *   ps5.hapticTone(440, 200);   // one note
+   *   ps5.hapticTone(song);       // static const ps5Controller::Note song[] = {{523,150}, ...};
    * The notes array must stay alive while playing (use static const). */
   struct Note { uint16_t hz, ms; };
-  void tone(uint16_t hz, uint16_t ms, uint8_t volume = 60);
-  void play(const Note* notes, size_t count, uint8_t volume = 60);
-  void stopSound();
-  bool isPlaying() const;
+  void hapticTone(uint16_t hz, uint16_t ms, uint8_t volume = 60);
+  template <size_t N> void hapticTone(const Note (&notes)[N], uint8_t volume = 60) { hapticTone(notes, N, volume); }
+  /* Runtime length. No default volume, so hapticTone(song, 80) picks the template above. */
+  void hapticTone(const Note* notes, size_t count, uint8_t volume);
+  void hapticStop();
+  bool hapticPlaying() const;
+
+  /* Built-in speaker: plays an Ogg Opus file (48 kHz, 160 kb/s CBR, 10 ms frames: make one with
+   * extras/make_opus.py) from a mounted filesystem, e.g. "/spiffs/a.opus".
+   * Non-blocking. Volume 0..100. False if the file can't be opened. A melody plays over it. */
+  bool speakerPlay(const char* path, uint8_t volume = 80);
+  void speakerStop();
+  bool speakerPlaying() const;
 
   /* Callbacks run on the Bluetooth task: keep them short. */
   void attach            (callback_t cb) { onPacket     = cb; }   /* every report (~250 Hz) */
@@ -137,6 +149,7 @@ void ps5_get_feature(uint8_t id);
 uint8_t ps5_parse_feature(const uint8_t* p, uint16_t len);   /* p = report id..., returns id */
 void ps5_send_power_off();
 void ps5_send_haptics(const int8_t* samples64);
+void ps5_send_speaker(const int8_t* samples64, const uint8_t* opus200);
 void ps5_on_link(bool up);                                    /* ps5Controller.cpp */
 void ps5_on_input(const uint8_t* p, uint16_t len);
 void ps5_l2cap_init();                                        /* bluedroid/bluedroid.cpp */
@@ -145,6 +158,6 @@ bool ps5_l2cap_up();                                          /* both HID channe
 bool ps5_l2cap_idle();                                        /* no channel open at all */
 bool ps5_l2cap_target(uint8_t* out);                          /* copies MAC if set */
 void ps5_l2cap_forget();
-void ps5_l2cap_send(bool control, const uint8_t* d, uint8_t len);
+void ps5_l2cap_send(bool control, const uint8_t* d, uint16_t len);
 
 #endif

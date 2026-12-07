@@ -23,13 +23,13 @@ void loop() {
 - **Pair once:** hold **PS + Create** until the lightbar flashes. After that, pressing **PS** reconnects (the link key survives reboots).
 - `ps5.begin("AA:BB:CC:DD:EE:FF")` connects to one specific pad. `ps5.forget()` unpairs it. `ps5.powerOff()` switches it off.
 - Nothing blocks: scanning, connecting, reconnecting and sending all run on the Bluetooth task.
-- Demo of every feature: *File → Examples → esp-ps5 → testEverything*.
+- Examples: *File → Examples → esp-ps5 →* **basicExample** (read the controls) or **testEverything** (every feature).
 
 ## Input
 
 ```cpp
 ps5.lx, ly, rx, ry          // -128..127, 0 = centre, push UP = negative   (lxPct() ... = -100..100)
-ps5.deadzone = 10;          // % of stick travel that reads 0 (default 10, 0 = raw)
+ps5.deadzone = 12.5;        // % of stick travel that reads 0 (default 12.5, 0 = raw)
 ps5.l2, r2                  // 0..255                                      (l2Pct() ... = 0..100)
 ps5.cross                   // held?  also circle square triangle up down left right
 ps5.cross.pressed           // edge, latched until read. also .released
@@ -68,12 +68,22 @@ l2Machine(start, end, ampA, ampB, hz, periodTenths)
 
 ```cpp
 static const ps5Controller::Note tune[] = {{523, 150}, {659, 150}, {0, 50}, {784, 300}};  // {hz, ms}, 0 = rest
-ps5.play(tune, 4);           // background; volume 0..100 as 3rd arg
-ps5.tone(440, 200);          // single note
-ps5.stopSound();  ps5.isPlaying();
+ps5.hapticTone(tune);        // melody in the background; volume 0..100: hapticTone(tune, 80)
+ps5.hapticTone(440, 200);    // single note
+ps5.hapticStop();  ps5.hapticPlaying();
 ```
 
-Plays through the voice-coil actuators (3 kHz PCM, notes up to ~1.5 kHz); rumble is mixed in. The built-in speaker needs Opus-encoded audio and is not supported.
+Plays through the voice-coil actuators (3 kHz PCM, notes up to ~1.5 kHz); rumble is mixed in.
+
+## Speaker
+
+```cpp
+SPIFFS.begin();                              // or LittleFS: "/littlefs/..."
+ps5.speakerPlay("/spiffs/sound.opus");       // background; volume 0..100 as 2nd arg (default 80)
+ps5.speakerStop();  ps5.speakerPlaying();
+```
+
+The file must be Ogg Opus at 48 kHz, 160 kb/s CBR, 10 ms frames (200-byte packets); the ESP32 copies packets, it never decodes. Convert and flash your own sounds: [extras/README.md](extras/README.md).
 
 ## Callbacks (optional, run on the BT task: keep them short)
 
